@@ -133,22 +133,32 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       - name: roll the container app to the new image
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
+          if [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "::error::no ANTHROPIC_API_KEY secret is visible to the demo environment; not deploying a demo without a key"
+            exit 1
+          fi
+          az extension add --name containerapp --upgrade --only-show-errors
           az containerapp secret set \
             --name "${{ vars.AZURE_CONTAINERAPP }}" --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
-            --secrets anthropic-api-key="${{ secrets.ANTHROPIC_API_KEY }}"
+            --secrets anthropic-api-key="$ANTHROPIC_API_KEY"
           az containerapp update \
             --name "${{ vars.AZURE_CONTAINERAPP }}" --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
             --image "${{ needs.docker.outputs.image }}" \
             --set-env-vars ANTHROPIC_API_KEY=secretref:anthropic-api-key RUNS_DIR=/data/runs
           FQDN=$(az containerapp show --name "${{ vars.AZURE_CONTAINERAPP }}" --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" --query properties.configuration.ingress.fqdn -o tsv)
+          # The previous revision keeps serving until the new one is ready, so a bare 200 proves nothing:
+          # wait until /health reports this commit (the image is built with APP_VERSION=0.3.0+<sha>).
           ok=0
-          for i in $(seq 1 30); do
-            if curl -fsS "https://$FQDN/health"; then ok=1; break; fi
+          for i in $(seq 1 60); do
+            if curl -fsS "https://$FQDN/health" | grep -q "${{ github.sha }}"; then ok=1; break; fi
             sleep 5
           done
           if [ "$ok" -ne 1 ]; then
-            echo "::error::https://$FQDN/health never answered"
+            echo "::error::https://$FQDN/health never reported version ${{ github.sha }}"
             exit 1
           fi
+          curl -fsS "https://$FQDN/health"
           echo "deployed https://$FQDN" | tee -a "$GITHUB_STEP_SUMMARY"
